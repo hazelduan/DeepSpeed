@@ -811,7 +811,7 @@ def _run_experts_triton_grouped_mm(
 
 
 def _run_experts_grouped_mm_fn(
-    grouped_mm_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    grouped_mm_fn: Callable[..., torch.Tensor],
     w1: torch.Tensor,
     w2: torch.Tensor,
     w3: torch.Tensor,
@@ -820,52 +820,43 @@ def _run_experts_grouped_mm_fn(
     activation: str = "swiglu",
     alpha: float = 1.702,
     limit: float = 7.0,
+    *,
+    trans_b: bool = False,
+    fused_activation: bool = True,
 ) -> torch.Tensor:
-    """Compute the expert MLP with ``grouped_mm_fn(x, w, offsets)``, ``x @ w[e]^T`` per expert, for its GEMMs.
+    """Compute the expert MLP with a grouped-GEMM backend.
 
-    ``w`` keeps the native ``[E, N, K]`` layout. Args otherwise mirror :func:`_run_experts_grouped_mm`.
+    The default backend contract is ``grouped_mm_fn(x, w, offsets)`` with int32 offsets. ``trans_b=True`` selects
+    ``grouped_mm_fn(x, w, int64_offsets, trans_b=True)`` and casts each result back to its input dtype. Both forms
+    keep weights in their native ``[E, N, K]`` layout and zero any input rows beyond the routed token count.
     """
-    offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
-
-    dtype = x.dtype
-    gate = grouped_mm_fn(x, w1.to(dtype), offsets)
-    up = grouped_mm_fn(x, w3.to(dtype), offsets)
-    h = apply_expert_activation(gate, up, activation, alpha, limit)
-    return grouped_mm_fn(h, w2.to(dtype), offsets).type_as(x)
-
-
-# ---------------------------------------------------------------------------
-# GroupedExperts module
-# ---------------------------------------------------------------------------
-
-
-def _run_experts_with_grouped_mm(w1,
-                                 w2,
-                                 w3,
-                                 x,
-                                 num_tokens_per_expert,
-                                 activation="swiglu",
-                                 alpha=1.702,
-                                 limit=7.0,
-                                 *,
-                                 grouped_mm):
-    """Keep routing, padding and activation independent of the GEMM backend."""
-    offsets = num_tokens_per_expert.cumsum(0).to(torch.int64)
+    offset_dtype = torch.int64 if trans_b else torch.int32
+    offsets = num_tokens_per_expert.cumsum(0).to(offset_dtype)
     rows = int(offsets[-1].item())
     if rows < 0 or rows > x.shape[0]:
         raise ValueError("Expert token counts exceed the available rows")
     inputs = x[:rows]
 
+    dtype = x.dtype
+
     def mm(lhs, weight):
-        return grouped_mm(lhs, weight.to(x.dtype), offsets, trans_b=True).to(lhs.dtype)
+        weight = weight.to(dtype)
+        if trans_b:
+            return grouped_mm_fn(lhs, weight, offsets, trans_b=True).to(lhs.dtype)
+        return grouped_mm_fn(lhs, weight, offsets)
 
     gate = mm(inputs, w1)
     up = mm(inputs, w3)
-    hidden = apply_expert_activation(gate, up, activation, alpha, limit, fused=False)
-    output = mm(hidden, w2)
+    hidden = apply_expert_activation(gate, up, activation, alpha, limit, fused=fused_activation)
+    output = mm(hidden, w2).type_as(x)
     if rows == x.shape[0]:
         return output
     return torch.cat((output, output.new_zeros((x.shape[0] - rows, output.shape[-1]))))
+
+
+# ---------------------------------------------------------------------------
+# GroupedExperts module
+# ---------------------------------------------------------------------------
 
 
 class _AcceleratorGroupedGemm(nn.Module):
@@ -1021,13 +1012,15 @@ class GroupedExperts(nn.Module):
                          and get_accelerator().on_accelerator(x)):
             if self.gate_up_impl == "fused":
                 raise RuntimeError("The accelerator grouped GEMM override requires separate gate/up projections")
-            return _run_experts_with_grouped_mm(self.w1,
-                                                self.w2,
-                                                self.w3,
-                                                x,
-                                                num_tokens_per_expert,
-                                                *act,
-                                                grouped_mm=self.grouped_mm)
+            return _run_experts_grouped_mm_fn(self.grouped_mm,
+                                              self.w1,
+                                              self.w2,
+                                              self.w3,
+                                              x,
+                                              num_tokens_per_expert,
+                                              *act,
+                                              trans_b=True,
+                                              fused_activation=False)
         if self.use_triton_grouped_mm:
             return _run_experts_triton_grouped_mm(self.w1, self.w2, self.w3, x, num_tokens_per_expert, *act)
         elif self.use_grouped_mm:

@@ -87,6 +87,21 @@ def test_ao_weight_rebinding_preserves_recipes_and_tracks_flat_updates():
         torch.testing.assert_close(torch.add(parameter, 0), initial + 2, rtol=0, atol=0)
 
 
+class _TensorWrapper(torch.Tensor):
+    __torch_function__ = torch._C._disabled_torch_function_impl
+
+    def __tensor_flatten__(self):
+        return [], []
+
+
+def test_weight_rebinding_bounds_storage_without_truncating_strided_views():
+    source = torch.arange(20, dtype=torch.bfloat16).as_strided((3, 2), (4, 1))
+    target = torch.zeros(3, 2, dtype=torch.bfloat16).as_subclass(_TensorWrapper)
+    set_tensor_data(target, source)
+    torch.testing.assert_close(target.as_subclass(torch.Tensor), source, rtol=0, atol=0)
+    assert target.untyped_storage().nbytes() == 10 * source.element_size()
+
+
 def test_ao_checkpoint_loader_restores_wrapped_and_plain_parameters(tmp_path):
     # Catches callable map_location rejecting serialized wrapper metadata.
     pytest.importorskip("torchao.prototype.moe_training.config")
@@ -94,20 +109,25 @@ def test_ao_checkpoint_loader_restores_wrapped_and_plain_parameters(tmp_path):
     from torchao.quantization import FqnToConfig, quantize_
     from deepspeed.runtime.state_dict_factory import SDLoaderFactory
 
-    model = nn.Sequential(*(nn.Linear(16, 16, bias=False, dtype=torch.bfloat16) for _ in range(2)))
-    quantize_(model, FqnToConfig({"1": Float8TrainingOpConfig(float8_linear_recipe="tensorwise")}), filter_fn=None)
+    model = nn.Sequential(*(nn.Linear(16, 16, bias=False, dtype=torch.bfloat16) for _ in range(51)))
+    recipes = {str(index): Float8TrainingOpConfig(float8_linear_recipe="tensorwise") for index in range(50)}
+    quantize_(model, FqnToConfig(recipes), filter_fn=None)
     parameters = list(model.parameters())
-    flat = flatten_dense_tensors(parameters).detach()
+    baseline_path = tmp_path / "baseline_model_states.pt"
+    torch.save({"module": model.state_dict(), "mp_world_size": 1}, baseline_path)
+    flat = flatten_dense_tensors(parameters[:-1]).detach()
     offset = 0
-    for parameter in parameters:
+    for parameter in parameters[:-1]:
         view = flat.narrow(0, offset, parameter.numel()).view(parameter.shape)
         set_tensor_data(parameter, view)
         offset += parameter.numel()
-    path = str(tmp_path / "mp_rank_00_model_states.pt")
+    path = tmp_path / "mp_rank_00_model_states.pt"
     torch.save({"module": model.state_dict(), "mp_world_size": 1}, path)
-    loader = SDLoaderFactory.get_sd_loader([path], checkpoint_engine=None)
+    # Rebinding every wrapped parameter to one flat buffer must not serialize each parameter's remaining storage tail.
+    assert path.stat().st_size <= baseline_path.stat().st_size * 1.05
+    loader = SDLoaderFactory.get_sd_loader([str(path)], checkpoint_engine=None)
     loaded_path, state, _ = loader.load(mp_world_size=1, mp_rank=0)
-    assert loaded_path == path
+    assert loaded_path == str(path)
     for name, expected in model.state_dict().items():
         actual = state["module"][name]
         assert actual.device.type == "cpu"
