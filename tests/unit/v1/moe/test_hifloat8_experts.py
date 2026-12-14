@@ -46,8 +46,8 @@ def test_reference_experts_match_independent_linear_modules(counts):
                 assert torch.count_nonzero(weight.grad[i]) == 0
 
 
-def test_npu_expert_helper_preserves_upstream_activation(monkeypatch):
-    """The NPU GEMM dispatch must use AutoEP's resolved expert activation."""
+def test_transposed_grouped_mm_helper_preserves_upstream_activation():
+    """The grouped GEMM dispatch must use AutoEP's resolved expert activation."""
     # Pin the merge regression without NPU hardware: the stub implements the
     # native grouped GEMM contract while the helper supplies activation policy.
     import deepspeed.moe.ep_experts as ep_experts
@@ -62,14 +62,16 @@ def test_npu_expert_helper_preserves_upstream_activation(monkeypatch):
     x = torch.randn(4, 8, requires_grad=True)
     weights = [torch.randn(shape, requires_grad=True) for shape in ((2, 16, 8), (2, 8, 16), (2, 16, 8))]
     w1, w2, w3 = weights
-    actual = ep_experts._run_experts_with_grouped_mm(w1,
-                                                     w2,
-                                                     w3,
-                                                     x,
-                                                     counts,
-                                                     "swiglu_clamped",
-                                                     limit=0.5,
-                                                     grouped_mm=fake_grouped_mm)
+    actual = ep_experts._run_experts_grouped_mm_fn(fake_grouped_mm,
+                                                   w1,
+                                                   w2,
+                                                   w3,
+                                                   x,
+                                                   counts,
+                                                   "swiglu_clamped",
+                                                   limit=0.5,
+                                                   trans_b=True,
+                                                   fused_activation=False)
 
     x_ref = x.detach().clone().requires_grad_()
     w1_ref, w2_ref, w3_ref = [w.detach().clone().requires_grad_() for w in weights]

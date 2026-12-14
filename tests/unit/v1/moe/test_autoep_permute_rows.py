@@ -2,6 +2,8 @@
 # DeepSpeed Team
 """The gather-based AutoEP expert reorder against the zero-row-and-index reference, compared with torch.equal."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -41,35 +43,19 @@ def _grads(function, inputs, upstream):
     return output.detach(), grad
 
 
-@pytest.mark.parametrize("rows_by_source", [
-    [[0, 0], [0, 0]],
-    [[3, 0, 2], [1, 4, 0]],
-    [[0, 5, 0, 1], [7, 0, 0, 0]],
+@pytest.mark.parametrize("triton_available,triton_supported,device_type,use_cpu", [
+    (True, True, "cuda", False),
+    (True, False, "cuda", True),
+    (False, True, "cuda", True),
+    (True, False, "npu", True),
+    (True, True, "cpu", True),
 ])
-def test_torch_indexer_matches_cpu_reference(rows_by_source):
-    counts = torch.tensor(rows_by_source, dtype=torch.int32)
-    ranks, experts = counts.shape
-    flat = counts.flatten()
-    starts = flat.cumsum(0) - flat
-    alignment = ep_kernels.TOKEN_GROUP_ALIGN_SIZE_M
-    sizes = ((counts.sum(0).clamp_min(alignment) + alignment - 1) // alignment) * alignment
-    write_offsets = sizes.cumsum(0) - sizes
-    max_len = int(flat.sum()) + experts * alignment + alignment
-    expected = ep_kernels.fill_indices_cpu(flat, starts, write_offsets, experts, ranks, max_len)
-    actual = ep_kernels.fill_indices_torch(flat, starts, write_offsets, experts, ranks, max_len)
-    assert torch.equal(actual, expected)
-
-
-@pytest.mark.parametrize("device_type,groups,expected", [
-    ("cpu", 256, True),
-    ("cuda", 256, False),
-    ("npu", 32, True),
-    ("npu", 48, True),
-    ("npu", 64, False),
-    ("npu", 256, False),
-])
-def test_permutation_index_backend_keeps_small_npu_groups_on_cpu(device_type, groups, expected):
-    assert ep_kernels.prefer_cpu_permutation_indices(device_type, groups) is expected
+def test_permutation_index_backend_requires_executable_triton_kernel(monkeypatch, triton_available, triton_supported,
+                                                                     device_type, use_cpu):
+    accelerator = SimpleNamespace(is_triton_supported=lambda: triton_supported)
+    monkeypatch.setattr(ep_kernels, "_TRITON_AVAILABLE", triton_available)
+    monkeypatch.setattr(ep_kernels, "get_accelerator", lambda: accelerator)
+    assert ep_kernels.prefer_cpu_permutation_indices(device_type) is use_cpu
 
 
 @pytest.mark.skipif(get_accelerator().device_name() != "npu", reason="requires NPU kernels")

@@ -448,9 +448,8 @@ def permute_by_local_expert(
     x_padded_per_expert = n_tokens + num_local_experts * alignment
     padded_max_len = ((x_padded_per_expert + alignment - 1) // alignment) * alignment
 
-    # Small NPU groups retain the lower-latency host reference path.
-    use_cpu = (local_counts_flat.device.type == "cpu"
-               or prefer_cpu_permutation_indices(tokens.device.type, local_counts_flat.numel()))
+    # Host indexing is the fallback whenever this device cannot run the fused Triton kernel.
+    use_cpu = (local_counts_flat.device.type == "cpu" or prefer_cpu_permutation_indices(tokens.device.type))
     counts_for_permute = local_counts_flat.cpu() if use_cpu else local_counts_flat
     with torch.no_grad():
         permuted_indices, m_sizes, _offsets = generate_permute_indices(
